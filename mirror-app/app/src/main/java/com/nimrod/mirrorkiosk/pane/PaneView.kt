@@ -92,6 +92,8 @@ class PaneView(context: Context, internal val io: Io) : FrameLayout(context) {
     private var slots: Map<String, Any?> = emptyMap()
     private var tokens = PaneLook.tokens(null)
     private val widgets = ArrayList<Native>()
+    /** The widgets that wait to be built until their rule holds (PaneDefer), and are taken down again when it no longer does. */
+    private var deferIds: Set<String> = emptySet()
     private var stillMode = false
     private var backdrop: Native? = null
 
@@ -141,8 +143,12 @@ class PaneView(context: Context, internal val io: Io) : FrameLayout(context) {
             val dim = minOf(maxOf(bg.num("dim") ?: 0.0, 0.0), 0.8)
             if (dim > 0) stage.addView(View(context).apply { setBackgroundColor(Math.round(dim * 255).toInt() shl 24) }, LayoutParams(1080, 1920))
         }
-        for (w in p["widgets"].list().map { it.obj() }) {
-            val n = Native.make(context, w, this) ?: continue
+        val specs = p["widgets"].list().map { it.obj() }
+        deferIds = PaneDefer.deferrableIds(specs, p["motion"].obj().str("widgets"))
+        val startsOff = if (deferIds.isEmpty()) emptySet() else offNow(specs).intersect(deferIds)
+        for (w in specs) {
+            // a widget that may wait and is off right now gets an empty stand-in; relayout builds it when its rule first holds
+            val n = (if (w.str("id") in startsOff) Waiting(w, View(context)) else Native.make(context, w, this)) ?: continue
             widgets.add(n)
             if (n.fullScreen) {
                 // a whole-screen decoration: its own layer over the whole pane, behind every widget (the player's z-index -1 layer)
@@ -255,6 +261,39 @@ class PaneView(context: Context, internal val io: Io) : FrameLayout(context) {
     private fun fadeMs(p: Map<String, Any?>): Long =
         ((p["motion"].obj().num("fade_s")?.takeIf { it > 0 }?.coerceIn(0.6, 2.0) ?: 0.6) * 1000).toLong()
 
+    /** The rule facts for one widget at [clock] (PaneLayout's env). */
+    private fun envFor(w: Map<String, Any?>, hasContent: (String) -> Boolean, clock: PaneText.Parts) = PaneRules.Env(
+        entityState = { slot -> stateFor(entityOf(w.str("id") ?: "", slot)) },
+        hasContent = hasContent,
+        clockMinutes = { clock.h * 60 + clock.mi },
+        clockDay = { clock.day },
+        presence = { if (io.someoneHere) true else io.presenceEntity?.let { io.state(it)?.get("state") == "on" } },
+    )
+
+    /** The ids of [specs] whose rule is off right now (only rules of the kinds PaneDefer allows are asked, so no content is needed). */
+    private fun offNow(specs: List<Map<String, Any?>>): Set<String> {
+        val clock = PaneText.parts(com.nimrod.mirrorkiosk.ClockFix.now(), io.zone)
+        return specs.filter { it.str("id") in deferIds && !PaneRules.widgetShouldShow(it, envFor(it, { false }, clock)) }.mapNotNull { it.str("id") }.toSet()
+    }
+
+    /** A widget that waits for its rule (PaneDefer): an empty view in its spot, nothing fetched or drawn. */
+    private class Waiting(spec: Map<String, Any?>, view: View) : Native(spec, view) {
+        override fun isEmpty() = true
+    }
+
+    /** Put [n] in the place of [old] (same spot in the stage, same box), and in the widget list. */
+    private fun replace(old: Native, n: Native) {
+        val at = stage.indexOfChild(old.view)
+        val lp = old.view.layoutParams
+        try { old.destroy() } catch (e: Exception) { }
+        stage.removeView(old.view)
+        stage.addView(n.view, at, lp)
+        old.spec.num("z")?.let { n.view.translationZ = it.toFloat() }
+        widgets[widgets.indexOf(old)] = n
+        n.applyStyle(PaneRules.styledFor(n.spec, stateFor(entityOf(n.id, "entity"))), tokens)
+        n.tick(com.nimrod.mirrorkiosk.ClockFix.now(), io.zone)
+    }
+
     /** PaneLayout with each auto_height widget measured at its width; then tops, visibility and fades. */
     private fun relayout(first: Boolean = false) {
         val byId = widgets.associateBy { it.id }
@@ -266,18 +305,19 @@ class PaneView(context: Context, internal val io: Io) : FrameLayout(context) {
                 n.view.measure(MeasureSpec.makeMeasureSpec(n.width, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
                 if (n.isEmpty()) 0.0 else n.view.measuredHeight.toDouble()
             },
-            env = { w, hasContent ->
-                PaneRules.Env(
-                    entityState = { slot -> stateFor(entityOf(w.str("id") ?: "", slot)) },
-                    hasContent = hasContent,
-                    clockMinutes = { clock.h * 60 + clock.mi },
-                    clockDay = { clock.day },
-                    presence = { if (io.someoneHere) true else io.presenceEntity?.let { io.state(it)?.get("state") == "on" } },
-                )
-            },
+            env = { w, hasContent -> envFor(w, hasContent, clock) },
         )
-        for ((id, p) in placed) {
+        // waiting widgets whose rule now holds are built; built ones whose rule stopped holding go back to waiting
+        if (deferIds.isNotEmpty()) for ((id, p) in placed) {
+            if (id !in deferIds) continue
             val n = byId[id] ?: continue
+            val show = p.state != "off"
+            if (show && n is Waiting) Native.make(context, n.spec, this)?.let { replace(n, it) }
+            else if (!show && n !is Waiting) replace(n, Waiting(n.spec, View(context)))
+        }
+        val shown = if (deferIds.isEmpty()) byId else widgets.associateBy { it.id }
+        for ((id, p) in placed) {
+            val n = shown[id] ?: continue
             if (n.fullScreen) continue          // the whole-screen layer stays put and shown, like the player's (it is not in the widget's box)
             (n.view.layoutParams as LayoutParams).let { if (it.topMargin != p.top.toInt()) { it.topMargin = p.top.toInt(); n.view.layoutParams = it } }
             val show = p.state != "off"
